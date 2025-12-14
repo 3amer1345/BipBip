@@ -1,0 +1,542 @@
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <nRF24L01.h>
+#include <RF24.h>
+#include <EEPROM.h>
+
+#define DEVICE_IS_A 1  
+
+U8G2_SSD1306_128X64_NONAME_1_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
+
+#define BTN_VALIDATE 2
+#define BTN_NEXT     A6
+#define ENCODER_A    3
+#define ENCODER_B    4
+#define LED_RED   5
+#define LED_GREEN 6
+#define LED_BLUE  9
+#define BUZZER_PIN 10
+
+#define NRF_CE   7
+#define NRF_CSN  8
+RF24 radio(NRF_CE, NRF_CSN);
+
+#if DEVICE_IS_A
+  const byte MY_ADDRESS[6]   = "BIPA1";
+  const byte DEST_ADDRESS[6] = "BIPB1";
+#else
+  const byte MY_ADDRESS[6]   = "BIPB1";
+  const byte DEST_ADDRESS[6] = "BIPA1";
+#endif
+
+const char charTable[] =
+  " ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  "abcdefghijklmnopqrstuvwxyz"
+  "0123456789"
+  ".,!?~";
+const int numChars = sizeof(charTable) - 1;
+
+#define MAX_MSG_LEN        100
+#define MAX_PSEUDO_LEN     20
+#define RADIO_PSEUDO_LEN   14
+#define CHUNK_SIZE         15
+
+int modeActuel = 0;
+char message[MAX_MSG_LEN + 1] = "";
+int  msgIndex = 0;
+int  prioriteIndex = 0;
+int  sonIndex = 0;
+int  canalIndex = 0;
+bool selectingPriority = false;
+
+char pseudo[MAX_PSEUDO_LEN + 1] = "";
+int  pseudoIndex = 0;
+
+long encoderPos = 0;
+
+unsigned long lastBtnValidateMillis = 0;
+unsigned long lastBtnNextMillis = 0;
+const unsigned long DEBOUNCE_MS = 180;
+
+struct MessagePacket {
+  uint8_t index;
+  uint8_t total;
+  uint8_t priority;
+  char    pseudo[RADIO_PSEUDO_LEN];
+  char    data[CHUNK_SIZE];
+};
+
+char receivedMsg[MAX_MSG_LEN + 1] = "";
+char receivedPseudo[RADIO_PSEUDO_LEN + 1] = "";
+int  receivedPriority = 0;
+bool hasNewMsg = false;
+int  receivedLen = 0;
+bool alertActive = false;
+
+bool btnValidatePressedRaw() { return (digitalRead(BTN_VALIDATE) == LOW); }
+bool btnNextPressedRaw() { return (analogRead(BTN_NEXT) < 50); }
+
+bool btnValidatePressed() {
+  if (btnValidatePressedRaw()) {
+    if (millis() - lastBtnValidateMillis > DEBOUNCE_MS) {
+      lastBtnValidateMillis = millis();
+      while (digitalRead(BTN_VALIDATE) == LOW) delay(5);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool btnNextPressed() {
+  if (btnNextPressedRaw()) {
+    if (millis() - lastBtnNextMillis > DEBOUNCE_MS) {
+      lastBtnNextMillis = millis();
+      delay(120);
+      return true;
+    }
+  }
+  return false;
+}
+
+void setLED(int r, int g, int b) { analogWrite(LED_RED, r); analogWrite(LED_GREEN, g); analogWrite(LED_BLUE, b); }
+void eteindreLED() { setLED(0, 0, 0); }
+void soundAigu() { tone(BUZZER_PIN, 1500, 200); }
+void soundGrave() { tone(BUZZER_PIN, 400, 200); }
+void soundBipBip() { tone(BUZZER_PIN, 800, 150); delay(200); tone(BUZZER_PIN, 800, 150); }
+
+void resetComposer() {
+  msgIndex = 0; encoderPos = 0; message[0] = '\0';
+  prioriteIndex = 0; selectingPriority = false; eteindreLED();
+}
+
+void resetPseudoEditor() { encoderPos = 0; pseudoIndex = strlen(pseudo); }
+
+const char* prioriteToText(int p) {
+  if (p == 0) return "NORMAL";
+  if (p == 1) return "IMPORTANT";
+  return "URGENT";
+}
+
+// Canal 3 rendu plus fiable: 100 au lieu de 108
+uint8_t getCanalFreq(int idx) {
+  if (idx == 0) return 76;
+  if (idx == 1) return 90;
+  return 100;
+}
+
+void saveSettings() {
+  EEPROM.put(0, pseudo);
+  EEPROM.put(30, sonIndex);
+  EEPROM.put(31, canalIndex);
+}
+
+void loadSettings() {
+  char tempPseudo[MAX_PSEUDO_LEN + 1];
+  EEPROM.get(0, tempPseudo);
+  EEPROM.get(30, sonIndex);
+  EEPROM.get(31, canalIndex);
+
+  if (tempPseudo[0] != 255 && tempPseudo[0] != 0 && tempPseudo[0] >= 32 && tempPseudo[0] <= 126) {
+    strncpy(pseudo, tempPseudo, MAX_PSEUDO_LEN);
+    pseudo[MAX_PSEUDO_LEN] = '\0';
+    pseudoIndex = strlen(pseudo);
+  } else {
+    pseudo[0] = '\0';
+    pseudoIndex = 0;
+  }
+  if (sonIndex > 2) sonIndex = 0;
+  if (canalIndex > 2) canalIndex = 0;
+}
+
+// Encodeur stable (anti-saut) : quadrature + anti-rebond
+void pollEncoder() {
+  static uint8_t last = 0;
+  static unsigned long lastStepMs = 0;
+
+  uint8_t a = digitalRead(ENCODER_A);
+  uint8_t b = digitalRead(ENCODER_B);
+  uint8_t ab = (a << 1) | b;
+
+  unsigned long now = millis();
+  if (now - lastStepMs < 12) { last = ab; return; } // passe a 6 si encore trop sensible
+
+  int8_t dir = 0;
+  if ((last == 0b00 && ab == 0b01) || (last == 0b01 && ab == 0b11) ||
+      (last == 0b11 && ab == 0b10) || (last == 0b10 && ab == 0b00)) dir = +1;
+  else if ((last == 0b00 && ab == 0b10) || (last == 0b10 && ab == 0b11) ||
+           (last == 0b11 && ab == 0b01) || (last == 0b01 && ab == 0b00)) dir = -1;
+
+  if (dir != 0) {
+    encoderPos += dir;
+    lastStepMs = now;
+  }
+
+  last = ab;
+}
+
+void displayIntro() {
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 12, "BIPBIP");
+    display.drawHLine(0, 14, 128);
+    display.drawStr(0, 32, "Pret a communiquer");
+    display.drawStr(0, 50, DEVICE_IS_A ? "Mode: A" : "Mode: B");
+  } while (display.nextPage());
+  delay(900);
+}
+
+void displayMenu() {
+  int idx = (encoderPos % 3 + 3) % 3;
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 10, "Accueil");
+    display.drawHLine(0, 12, 128);
+    display.drawStr(0, 28, idx==0 ? "[X] Ecrire Msg" : "[ ] Ecrire Msg");
+    display.drawStr(0, 42, idx==1 ? "[X] Reglages"   : "[ ] Reglages");
+    display.drawStr(0, 56, idx==2 ? "[X] Lire Msg"   : "[ ] Lire Msg");
+  } while (display.nextPage());
+}
+
+// Efface proprement la zone "Sel:" pour eviter EEF
+static void clearSelZone() {
+  display.setDrawColor(0);
+  display.drawBox(0, 44, 128, 20);
+  display.setDrawColor(1);
+}
+
+void displayComposer() {
+  int idx = (encoderPos % numChars + numChars) % numChars;
+  char lettre = charTable[idx];
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    char buf[24];
+    sprintf(buf, "Msg [%d/100]", (int)strlen(message));
+    display.drawStr(0, 10, buf);
+    display.drawStr(0, 22, message);
+    display.drawHLine(0, 35, 128);
+
+    clearSelZone();
+    display.drawStr(0, 56, "Sel:");
+
+    if (lettre == '~') display.drawStr(80, 56, "EFF");
+    else if (lettre == ' ') display.drawStr(80, 56, "[_]");
+    else {
+      display.setFont(u8g2_font_10x20_tr);
+      char s[2] = {lettre, 0};
+      display.drawStr(100, 62, s);
+    }
+  } while (display.nextPage());
+}
+
+void displayPriority() {
+  int idx = (encoderPos % 3 + 3) % 3;
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 10, "Priorite:");
+    display.drawHLine(0, 16, 128);
+    display.drawStr(10, 30, idx==0 ? "> NORMAL" : "  NORMAL");
+    display.drawStr(10, 43, idx==1 ? "> IMPORTANT" : "  IMPORTANT");
+    display.drawStr(10, 56, idx==2 ? "> URGENT" : "  URGENT");
+  } while (display.nextPage());
+  switch(idx) {
+    case 0: setLED(0, 255, 0); break;
+    case 1: setLED(0, 0, 255); break;
+    case 2: setLED(255, 0, 0); break;
+  }
+}
+
+void displaySound() {
+  int idx = (encoderPos % 3 + 3) % 3;
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 10, "Son Alerte:");
+    display.drawHLine(0, 16, 128);
+    display.drawStr(10, 30, idx==0 ? "> AIGU" : "  AIGU");
+    display.drawStr(10, 43, idx==1 ? "> GRAVE" : "  GRAVE");
+    display.drawStr(10, 56, idx==2 ? "> BIP-BIP" : "  BIP-BIP");
+  } while (display.nextPage());
+}
+
+void displayCanalEditor() {
+  int idx = (encoderPos % 3 + 3) % 3;
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 10, "Canal Radio:");
+    display.drawHLine(0, 16, 128);
+    display.drawStr(10, 30, idx==0 ? "> CANAL 1" : "  CANAL 1");
+    display.drawStr(10, 43, idx==1 ? "> CANAL 2" : "  CANAL 2");
+    display.drawStr(10, 56, idx==2 ? "> CANAL 3" : "  CANAL 3");
+  } while (display.nextPage());
+}
+
+void displayValidation() {
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 20, "Message Envoye !");
+    char buf[30];
+    sprintf(buf, "Priorite: %s", prioriteToText(prioriteIndex));
+    display.drawStr(0, 35, buf);
+  } while (display.nextPage());
+}
+
+void displayPseudoEditor() {
+  int idx = (encoderPos % numChars + numChars) % numChars;
+  char lettre = charTable[idx];
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    char buf[24];
+    sprintf(buf, "Pseudo [%d/20]", (int)strlen(pseudo));
+    display.drawStr(0, 10, buf);
+    sprintf(buf, "Pseudo: %s", pseudo);
+    display.drawStr(0, 22, buf);
+    display.drawHLine(0, 35, 128);
+
+    clearSelZone();
+    display.drawStr(0, 56, "Sel:");
+
+    if (lettre == '~') display.drawStr(80, 56, "EFF");
+    else if (lettre == ' ') display.drawStr(80, 56, "[_]");
+    else {
+      display.setFont(u8g2_font_10x20_tr);
+      char s[2] = {lettre, 0};
+      display.drawStr(100, 62, s);
+    }
+  } while (display.nextPage());
+}
+
+void displayNoMessage() {
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 25, "Aucun message recu");
+  } while (display.nextPage());
+  delay(1500);
+}
+
+void displayReceivedMessage() {
+  display.firstPage();
+  do {
+    display.setFont(u8g2_font_6x10_tr);
+    display.drawStr(0, 10, "Message recu:");
+    char buf[32];
+    sprintf(buf, "De: %s", receivedPseudo);
+    display.drawStr(0, 22, buf);
+    display.drawStr(0, 34, receivedMsg);
+  } while (display.nextPage());
+}
+
+void startAlert() {
+  alertActive = true;
+  if (receivedPriority == 0) setLED(0, 255, 0);
+  else if (receivedPriority == 1) setLED(0, 0, 255);
+  else setLED(255, 0, 0);
+  if (sonIndex == 0) soundAigu();
+  else if (sonIndex == 1) soundGrave();
+  else soundBipBip();
+}
+
+void stopAlertIfNeeded() {
+  if (!alertActive) return;
+  if (btnValidatePressedRaw() || btnNextPressedRaw()) {
+    eteindreLED(); alertActive = false;
+  }
+}
+
+void sendMessage(const char* msg, uint8_t priority) {
+  if (!msg) return;
+  uint8_t len = strlen(msg);
+  if (len == 0 || len > MAX_MSG_LEN) return;
+  uint8_t totalPackets = (len + CHUNK_SIZE - 1) / CHUNK_SIZE;
+
+  char pseudoRadio[RADIO_PSEUDO_LEN];
+  memset(pseudoRadio, 0, RADIO_PSEUDO_LEN);
+  strncpy(pseudoRadio, pseudo, RADIO_PSEUDO_LEN);
+
+  radio.stopListening();
+  radio.openWritingPipe(DEST_ADDRESS);
+
+  for (uint8_t i = 0; i < totalPackets; i++) {
+    MessagePacket p;
+    p.index = i; p.total = totalPackets; p.priority = priority;
+    memcpy(p.pseudo, pseudoRadio, RADIO_PSEUDO_LEN);
+
+    uint8_t start = i * CHUNK_SIZE;
+    uint8_t copyLen = (len - start > CHUNK_SIZE) ? CHUNK_SIZE : len - start;
+    memset(p.data, 0, CHUNK_SIZE);
+    memcpy(p.data, msg + start, copyLen);
+
+    radio.write(&p, sizeof(p));
+    delay(10);
+  }
+
+  radio.openReadingPipe(1, MY_ADDRESS);
+  radio.startListening();
+}
+
+void checkRadioReceive() {
+  while (radio.available()) {
+    MessagePacket p;
+    radio.read(&p, sizeof(p));
+
+    if (p.index == 0) {
+      memset(receivedMsg, 0, sizeof(receivedMsg));
+      receivedLen = 0; receivedPriority = p.priority;
+      memcpy(receivedPseudo, p.pseudo, RADIO_PSEUDO_LEN);
+      receivedPseudo[RADIO_PSEUDO_LEN] = '\0';
+    }
+
+    uint8_t dataLen = 0;
+    for (int i = 0; i < CHUNK_SIZE; i++) {
+      if (p.data[i] == '\0') break;
+      dataLen++;
+    }
+
+    if (receivedLen + dataLen > MAX_MSG_LEN) dataLen = MAX_MSG_LEN - receivedLen;
+    memcpy(receivedMsg + receivedLen, p.data, dataLen);
+    receivedLen += dataLen;
+    receivedMsg[receivedLen] = '\0';
+
+    if (p.index == p.total - 1) {
+      hasNewMsg = true;
+      startAlert();
+    }
+  }
+}
+
+void setup() {
+  pinMode(ENCODER_A, INPUT_PULLUP);
+  pinMode(ENCODER_B, INPUT_PULLUP);
+  pinMode(BTN_VALIDATE, INPUT_PULLUP);
+  pinMode(BTN_NEXT, INPUT);
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_BLUE, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  eteindreLED();
+  digitalWrite(BUZZER_PIN, LOW);
+
+  display.begin();
+  displayIntro();
+
+  loadSettings();
+
+  if (!radio.begin()) while(1);
+  radio.setPALevel(RF24_PA_LOW);
+  radio.setDataRate(RF24_250KBPS);
+  radio.setCRCLength(RF24_CRC_16);
+  radio.setRetries(3, 5);
+
+  radio.setChannel(getCanalFreq(canalIndex));
+  radio.openReadingPipe(1, MY_ADDRESS);
+  radio.startListening();
+}
+
+void loop() {
+  pollEncoder();
+  checkRadioReceive();
+  stopAlertIfNeeded();
+
+  if (modeActuel == 0) {
+    eteindreLED();
+    displayMenu();
+    if (btnValidatePressed()) {
+      int idx = (encoderPos % 3 + 3) % 3;
+      if (idx == 0) { resetComposer(); modeActuel = 1; }
+      else if (idx == 1) { resetPseudoEditor(); modeActuel = 2; }
+      else if (idx == 2) {
+        if (hasNewMsg) modeActuel = 5;
+        else { displayNoMessage(); encoderPos = 0; }
+      }
+    }
+  }
+  else if (modeActuel == 1) {
+    if (!selectingPriority) {
+      displayComposer();
+      if (btnValidatePressed()) {
+        int idx = (encoderPos % numChars + numChars) % numChars;
+        char lettre = charTable[idx];
+        if (lettre == '~') {
+          if (msgIndex > 0) { msgIndex--; message[msgIndex] = '\0'; }
+        } else {
+          if (msgIndex < MAX_MSG_LEN) { message[msgIndex++] = lettre; message[msgIndex] = '\0'; }
+        }
+      }
+      if (btnNextPressed() && msgIndex > 0) { selectingPriority = true; encoderPos = 0; }
+    } else {
+      displayPriority();
+      if (btnValidatePressed()) {
+        prioriteIndex = (encoderPos % 3 + 3) % 3;
+        sendMessage(message, prioriteIndex);
+        displayValidation();
+        delay(2000);
+        modeActuel = 0; encoderPos = 0;
+      }
+    }
+  }
+  else if (modeActuel == 2) {
+    displayPseudoEditor();
+    if (btnValidatePressed()) {
+      int idx = (encoderPos % numChars + numChars) % numChars;
+      char lettre = charTable[idx];
+      if (lettre == '~') {
+        if (pseudoIndex > 0) { pseudoIndex--; pseudo[pseudoIndex] = '\0'; }
+      } else {
+        if (pseudoIndex < MAX_PSEUDO_LEN) { pseudo[pseudoIndex++] = lettre; pseudo[pseudoIndex] = '\0'; }
+      }
+    }
+    if (btnNextPressed()) {
+      pseudoIndex = strlen(pseudo);
+      saveSettings();
+      modeActuel = 3;
+      encoderPos = sonIndex;
+    }
+  }
+  else if (modeActuel == 3) {
+    displaySound();
+    if (btnValidatePressed()) {
+      int idx = (encoderPos % 3 + 3) % 3;
+      if (idx == 0) soundAigu();
+      else if (idx == 1) soundGrave();
+      else soundBipBip();
+    }
+    if (btnNextPressed()) {
+      sonIndex = (encoderPos % 3 + 3) % 3;
+      saveSettings();
+      modeActuel = 4;
+      encoderPos = canalIndex;
+    }
+  }
+  else if (modeActuel == 4) {
+    displayCanalEditor();
+    if (btnValidatePressed()) {
+      int newCanal = (encoderPos % 3 + 3) % 3;
+      if (newCanal != canalIndex) {
+        canalIndex = newCanal;
+        radio.setChannel(getCanalFreq(canalIndex));
+      }
+    }
+    if (btnNextPressed()) {
+      canalIndex = (encoderPos % 3 + 3) % 3;
+      radio.setChannel(getCanalFreq(canalIndex));
+      saveSettings();
+      modeActuel = 0;
+      encoderPos = 0;
+    }
+  }
+  else if (modeActuel == 5) {
+    displayReceivedMessage();
+    if (btnNextPressed() || btnValidatePressed()) { modeActuel = 0; encoderPos = 0; }
+  }
+
+  delay(8);
+}
